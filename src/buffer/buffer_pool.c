@@ -1,4 +1,5 @@
 #include "buffer_pool.h"
+#include "../wal/wal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,8 +90,11 @@ int bp_init(BufferPool *bp, StorageManager *sm, uint32_t num_frames) {
 
   memset(bp, 0, sizeof(BufferPool));
   bp->sm = sm;
+  bp->wal = NULL;
   bp->num_frames = num_frames;
   bp->clock_hand = 0;
+  bp->hits = 0;
+  bp->misses = 0;
 
   uint32_t cap = 1;
   uint32_t target = num_frames * 2;
@@ -156,6 +160,7 @@ void bp_destroy(BufferPool *bp) {
       pthread_rwlock_destroy(&bp->frames[i].rwlatch);
     }
   }
+  pthread_mutex_destroy(&bp->latch);
 
   free(bp->frames);
   free(bp->ref_bits);
@@ -198,12 +203,15 @@ Page *bp_fetch_page(BufferPool *bp, page_id_t page_id) {
 
   int32_t frame = pt_lookup(bp, page_id);
   if (frame >= 0) {
+    bp->hits++;
     bp->frames[frame].pin_count++;
     bp->ref_bits[frame] = true;
     Page *p = &bp->frames[frame];
     pthread_mutex_unlock(&bp->latch);
     return p;
   }
+  
+  bp->misses++;
 
   if (page_id >= storage_num_pages(bp->sm)) {
     pthread_mutex_unlock(&bp->latch);
@@ -331,6 +339,7 @@ Page *bp_new_page(BufferPool *bp, page_id_t *out) {
 
   Page *p = &bp->frames[victim];
   page_init(p, new_id, PAGE_TYPE_DATA);
+  p->id = new_id;
   p->pin_count = 1;
   p->is_dirty = true;
   bp->ref_bits[victim] = true;
