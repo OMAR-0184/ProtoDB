@@ -7,6 +7,40 @@
 #include <errno.h>
 #include <stdlib.h>
 
+static int pread_all(int fd, void *buf, size_t count, off_t offset) {
+    uint8_t *dst = (uint8_t *)buf;
+    size_t total = 0;
+    while (total < count) {
+        ssize_t n = pread(fd, dst + total, count - total, offset + (off_t)total);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        total += (size_t)n;
+    }
+    return 0;
+}
+
+static int pwrite_all(int fd, const void *buf, size_t count, off_t offset) {
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t total = 0;
+    while (total < count) {
+        ssize_t n = pwrite(fd, src + total, count - total, offset + (off_t)total);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        total += (size_t)n;
+    }
+    return 0;
+}
+
 static int flush_meta(StorageManager *sm) {
     uint8_t buf[PAGE_SIZE];
     memset(buf, 0, PAGE_SIZE);
@@ -20,18 +54,13 @@ static int flush_meta(StorageManager *sm) {
     memcpy(buf, &ph, sizeof(PageHeader));
     memcpy(buf + PAGE_DATA_OFFSET, &sm->meta, sizeof(MetaPageHeader));
 
-    ssize_t n = pwrite(sm->fd, buf, PAGE_SIZE, 0);
-    if (n != PAGE_SIZE)
-        return -1;
-
-    return 0;
+    return pwrite_all(sm->fd, buf, PAGE_SIZE, 0);
 }
 
-static int load_meta(StorageManager *sm) {
+static int load_meta(StorageManager *sm, off_t file_size) {
     uint8_t buf[PAGE_SIZE];
 
-    ssize_t n = pread(sm->fd, buf, PAGE_SIZE, 0);
-    if (n != PAGE_SIZE)
+    if (pread_all(sm->fd, buf, PAGE_SIZE, 0) < 0)
         return -1;
 
     memcpy(&sm->meta, buf + PAGE_DATA_OFFSET, sizeof(MetaPageHeader));
@@ -42,10 +71,34 @@ static int load_meta(StorageManager *sm) {
         return -1;
     }
 
+    if (sm->meta.schema_version != SCHEMA_VERSION) {
+        fprintf(stderr, "storage_open: unsupported schema version %u (expected %u)\n",
+                sm->meta.schema_version, SCHEMA_VERSION);
+        return -1;
+    }
+
+    uint64_t file_pages = (uint64_t)file_size / PAGE_SIZE;
+    if (sm->meta.page_count == 0 || (uint64_t)sm->meta.page_count > file_pages) {
+        fprintf(stderr, "storage_open: invalid page_count %u for file size %lld\n",
+                sm->meta.page_count, (long long)file_size);
+        return -1;
+    }
+
+    if (sm->meta.free_list_head != INVALID_PAGE_ID &&
+        (sm->meta.free_list_head == META_PAGE_ID ||
+         sm->meta.free_list_head >= sm->meta.page_count)) {
+        fprintf(stderr, "storage_open: corrupt free_list_head %u\n",
+                sm->meta.free_list_head);
+        return -1;
+    }
+
     return 0;
 }
 
 int storage_open(StorageManager *sm, const char *path) {
+    if (!sm || !path)
+        return -1;
+
     memset(sm, 0, sizeof(StorageManager));
     sm->fd = -1;
 
@@ -100,7 +153,7 @@ int storage_open(StorageManager *sm, const char *path) {
             return -1;
         }
 
-        if (load_meta(sm) < 0) {
+        if (load_meta(sm, st.st_size) < 0) {
             close(fd);
             sm->fd = -1;
             return -1;
@@ -111,7 +164,7 @@ int storage_open(StorageManager *sm, const char *path) {
 }
 
 int storage_close(StorageManager *sm) {
-    if (sm->fd < 0)
+    if (!sm || sm->fd < 0)
         return -1;
 
     if (flush_meta(sm) < 0) {
@@ -127,12 +180,11 @@ int storage_close(StorageManager *sm) {
 }
 
 int storage_read_page(StorageManager *sm, page_id_t page_id, Page *p) {
-    if (sm->fd < 0 || page_id >= sm->meta.page_count)
+    if (!sm || !p || sm->fd < 0 || page_id >= sm->meta.page_count)
         return -1;
 
     off_t offset = (off_t)page_id * PAGE_SIZE;
-    ssize_t n = pread(sm->fd, p->data, PAGE_SIZE, offset);
-    if (n != PAGE_SIZE)
+    if (pread_all(sm->fd, p->data, PAGE_SIZE, offset) < 0)
         return -1;
 
     p->id        = page_id;
@@ -142,32 +194,38 @@ int storage_read_page(StorageManager *sm, page_id_t page_id, Page *p) {
 }
 
 int storage_write_page(StorageManager *sm, page_id_t page_id, Page *p) {
-    if (sm->fd < 0 || page_id >= sm->meta.page_count)
+    if (!sm || !p || sm->fd < 0 || page_id >= sm->meta.page_count)
         return -1;
 
     off_t offset = (off_t)page_id * PAGE_SIZE;
-    ssize_t n = pwrite(sm->fd, p->data, PAGE_SIZE, offset);
-    if (n != PAGE_SIZE)
-        return -1;
-
-    return 0;
+    return pwrite_all(sm->fd, p->data, PAGE_SIZE, offset);
 }
 
 int storage_allocate_page(StorageManager *sm, page_id_t *out) {
-    if (sm->fd < 0)
+    if (!sm || !out || sm->fd < 0)
         return -1;
 
     if (sm->meta.free_list_head != INVALID_PAGE_ID) {
         page_id_t reuse_id = sm->meta.free_list_head;
+        if (reuse_id == META_PAGE_ID || reuse_id >= sm->meta.page_count)
+            return -1;
 
         uint8_t buf[PAGE_SIZE];
         off_t offset = (off_t)reuse_id * PAGE_SIZE;
-        ssize_t n = pread(sm->fd, buf, PAGE_SIZE, offset);
-        if (n != PAGE_SIZE)
+        if (pread_all(sm->fd, buf, PAGE_SIZE, offset) < 0)
             return -1;
 
         page_id_t next_free;
         memcpy(&next_free, buf + PAGE_DATA_OFFSET, sizeof(page_id_t));
+        if (next_free != INVALID_PAGE_ID &&
+            (next_free == META_PAGE_ID || next_free >= sm->meta.page_count))
+            return -1;
+
+        sm->meta.free_list_head = next_free;
+        if (flush_meta(sm) < 0) {
+            sm->meta.free_list_head = reuse_id;
+            return -1;
+        }
 
         memset(buf, 0, PAGE_SIZE);
         PageHeader ph = {
@@ -177,19 +235,20 @@ int storage_allocate_page(StorageManager *sm, page_id_t *out) {
             .page_type      = PAGE_TYPE_FREE,
         };
         memcpy(buf, &ph, sizeof(PageHeader));
-        n = pwrite(sm->fd, buf, PAGE_SIZE, offset);
-        if (n != PAGE_SIZE)
+        if (pwrite_all(sm->fd, buf, PAGE_SIZE, offset) < 0) {
+            /* Restore next_free link if initialization write fails */
+            memcpy(buf + PAGE_DATA_OFFSET, &next_free, sizeof(page_id_t));
+            sm->meta.free_list_head = reuse_id;
+            (void)flush_meta(sm);
             return -1;
-
-        /* Only update in-memory state after disk write succeeds */
-        sm->meta.free_list_head = next_free;
-
-        if (flush_meta(sm) < 0)
-            return -1;
+        }
 
         *out = reuse_id;
         return 0;
     }
+
+    if (sm->meta.page_count >= INVALID_PAGE_ID)
+        return -1;
 
     page_id_t new_id = sm->meta.page_count;
     off_t new_size = (off_t)(new_id + 1) * PAGE_SIZE;
@@ -208,21 +267,49 @@ int storage_allocate_page(StorageManager *sm, page_id_t *out) {
         .page_type      = PAGE_TYPE_FREE,
     };
     memcpy(buf, &ph, sizeof(PageHeader));
-    ssize_t n = pwrite(sm->fd, buf, PAGE_SIZE, (off_t)new_id * PAGE_SIZE);
-    if (n != PAGE_SIZE)
+    if (pwrite_all(sm->fd, buf, PAGE_SIZE, (off_t)new_id * PAGE_SIZE) < 0) {
+        (void)ftruncate(sm->fd, (off_t)new_id * PAGE_SIZE);
         return -1;
+    }
 
     sm->meta.page_count = new_id + 1;
-
-    if (flush_meta(sm) < 0)
+    if (flush_meta(sm) < 0) {
+        sm->meta.page_count = new_id;
+        (void)ftruncate(sm->fd, (off_t)new_id * PAGE_SIZE);
         return -1;
+    }
 
     *out = new_id;
     return 0;
 }
 
+static bool is_page_in_free_list(StorageManager *sm, page_id_t page_id) {
+    page_id_t cur = sm->meta.free_list_head;
+    page_id_t steps = 0;
+
+    while (cur != INVALID_PAGE_ID && steps < sm->meta.page_count) {
+        if (cur == page_id)
+            return true;
+        if (cur == META_PAGE_ID || cur >= sm->meta.page_count)
+            return true;
+
+        page_id_t next_free = INVALID_PAGE_ID;
+        off_t offset = (off_t)cur * PAGE_SIZE + (off_t)PAGE_DATA_OFFSET;
+        if (pread_all(sm->fd, &next_free, sizeof(page_id_t), offset) < 0)
+            return true;
+
+        cur = next_free;
+        steps++;
+    }
+
+    return cur != INVALID_PAGE_ID;
+}
+
 int storage_deallocate_page(StorageManager *sm, page_id_t page_id) {
-    if (sm->fd < 0 || page_id == META_PAGE_ID || page_id >= sm->meta.page_count)
+    if (!sm || sm->fd < 0 || page_id == META_PAGE_ID || page_id >= sm->meta.page_count)
+        return -1;
+
+    if (is_page_in_free_list(sm, page_id))
         return -1;
 
     uint8_t buf[PAGE_SIZE];
@@ -240,24 +327,32 @@ int storage_deallocate_page(StorageManager *sm, page_id_t page_id) {
     memcpy(buf + PAGE_DATA_OFFSET, &old_head, sizeof(page_id_t));
 
     off_t offset = (off_t)page_id * PAGE_SIZE;
-    ssize_t n = pwrite(sm->fd, buf, PAGE_SIZE, offset);
-    if (n != PAGE_SIZE)
+    if (pwrite_all(sm->fd, buf, PAGE_SIZE, offset) < 0)
         return -1;
 
     sm->meta.free_list_head = page_id;
+    if (flush_meta(sm) < 0) {
+        sm->meta.free_list_head = old_head;
+        return -1;
+    }
 
-    return flush_meta(sm);
+    return 0;
 }
 
 page_id_t storage_num_pages(StorageManager *sm) {
+    if (!sm)
+        return 0;
     return sm->meta.page_count;
 }
 
 int storage_read_pages(StorageManager *sm, page_id_t start, uint32_t count, Page *pages) {
-    if (sm->fd < 0 || count == 0)
+    if (!sm || !pages || sm->fd < 0 || count == 0)
         return -1;
 
     if (start >= sm->meta.page_count || count > sm->meta.page_count - start)
+        return -1;
+
+    if ((size_t)count > SIZE_MAX / PAGE_SIZE)
         return -1;
 
     /* Single pread for the entire contiguous range */
@@ -267,14 +362,13 @@ int storage_read_pages(StorageManager *sm, page_id_t start, uint32_t count, Page
         return -1;
 
     off_t offset = (off_t)start * PAGE_SIZE;
-    ssize_t n = pread(sm->fd, bulk_buf, total_bytes, offset);
-    if (n != (ssize_t)total_bytes) {
+    if (pread_all(sm->fd, bulk_buf, total_bytes, offset) < 0) {
         free(bulk_buf);
         return -1;
     }
 
     for (uint32_t i = 0; i < count; i++) {
-        memcpy(pages[i].data, bulk_buf + i * PAGE_SIZE, PAGE_SIZE);
+        memcpy(pages[i].data, bulk_buf + (size_t)i * PAGE_SIZE, PAGE_SIZE);
         pages[i].id        = start + i;
         pages[i].pin_count = 0;
         pages[i].is_dirty  = false;
