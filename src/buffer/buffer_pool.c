@@ -84,7 +84,7 @@ static int32_t clock_find_victim(BufferPool *bp) {
 }
 
 int bp_init(BufferPool *bp, StorageManager *sm, uint32_t num_frames) {
-  if (num_frames == 0)
+  if (!bp || !sm || num_frames == 0 || num_frames > (1u << 30))
     return -1;
 
   memset(bp, 0, sizeof(BufferPool));
@@ -93,7 +93,8 @@ int bp_init(BufferPool *bp, StorageManager *sm, uint32_t num_frames) {
   bp->clock_hand = 0;
 
   uint32_t cap = 1;
-  while (cap < num_frames * 2)
+  uint32_t target = num_frames * 2;
+  while (cap < target)
     cap <<= 1;
   bp->pt_capacity = cap;
 
@@ -103,7 +104,11 @@ int bp_init(BufferPool *bp, StorageManager *sm, uint32_t num_frames) {
   bp->pt_vals = malloc(cap * sizeof(int32_t));
 
   if (!bp->frames || !bp->ref_bits || !bp->pt_keys || !bp->pt_vals) {
-    bp_destroy(bp);
+    free(bp->frames);
+    free(bp->ref_bits);
+    free(bp->pt_keys);
+    free(bp->pt_vals);
+    memset(bp, 0, sizeof(BufferPool));
     return -1;
   }
 
@@ -112,21 +117,43 @@ int bp_init(BufferPool *bp, StorageManager *sm, uint32_t num_frames) {
     bp->pt_vals[i] = -1;
   }
 
-  for (uint32_t i = 0; i < num_frames; i++) {
-    bp->frames[i].id = INVALID_PAGE_ID;
-    pthread_rwlock_init(&bp->frames[i].rwlatch, NULL);
+  if (pthread_mutex_init(&bp->latch, NULL) != 0) {
+    free(bp->frames);
+    free(bp->ref_bits);
+    free(bp->pt_keys);
+    free(bp->pt_vals);
+    memset(bp, 0, sizeof(BufferPool));
+    return -1;
   }
 
-  pthread_mutex_init(&bp->latch, NULL);
+  for (uint32_t i = 0; i < num_frames; i++) {
+    bp->frames[i].id = INVALID_PAGE_ID;
+    if (pthread_rwlock_init(&bp->frames[i].rwlatch, NULL) != 0) {
+      for (uint32_t j = 0; j < i; j++)
+        pthread_rwlock_destroy(&bp->frames[j].rwlatch);
+      pthread_mutex_destroy(&bp->latch);
+      free(bp->frames);
+      free(bp->ref_bits);
+      free(bp->pt_keys);
+      free(bp->pt_vals);
+      memset(bp, 0, sizeof(BufferPool));
+      return -1;
+    }
+  }
 
   return 0;
 }
 
 void bp_destroy(BufferPool *bp) {
-  if (bp->frames && bp->sm) {
+  if (!bp)
+    return;
+
+  if (bp->frames) {
     for (uint32_t i = 0; i < bp->num_frames; i++) {
-      if (bp->frames[i].is_dirty && bp->frames[i].id != INVALID_PAGE_ID)
+      if (bp->sm && bp->frames[i].is_dirty &&
+          bp->frames[i].id != INVALID_PAGE_ID)
         storage_write_page(bp->sm, bp->frames[i].id, &bp->frames[i]);
+      pthread_rwlock_destroy(&bp->frames[i].rwlatch);
     }
   }
 
@@ -134,16 +161,39 @@ void bp_destroy(BufferPool *bp) {
   free(bp->ref_bits);
   free(bp->pt_keys);
   free(bp->pt_vals);
-
-  for (uint32_t i = 0; i < bp->num_frames; i++) {
-    pthread_rwlock_destroy(&bp->frames[i].rwlatch);
-  }
   pthread_mutex_destroy(&bp->latch);
 
   memset(bp, 0, sizeof(BufferPool));
 }
 
+static int32_t acquire_victim_frame(BufferPool *bp) {
+  for (uint32_t i = 0; i < bp->num_frames; i++) {
+    if (bp->frames[i].id == INVALID_PAGE_ID)
+      return (int32_t)i;
+  }
+
+  int32_t victim = clock_find_victim(bp);
+  if (victim < 0)
+    return -1;
+
+  Page *vp = &bp->frames[victim];
+  if (vp->is_dirty) {
+    if (storage_write_page(bp->sm, vp->id, vp) < 0)
+      return -1;
+    vp->is_dirty = false;
+  }
+
+  pt_remove(bp, vp->id);
+  vp->id = INVALID_PAGE_ID;
+  vp->pin_count = 0;
+  bp->ref_bits[victim] = false;
+  return victim;
+}
+
 Page *bp_fetch_page(BufferPool *bp, page_id_t page_id) {
+  if (!bp || page_id == INVALID_PAGE_ID)
+    return NULL;
+
   pthread_mutex_lock(&bp->latch);
 
   int32_t frame = pt_lookup(bp, page_id);
@@ -155,35 +205,23 @@ Page *bp_fetch_page(BufferPool *bp, page_id_t page_id) {
     return p;
   }
 
-  int32_t victim = -1;
-
-  for (uint32_t i = 0; i < bp->num_frames; i++) {
-    if (bp->frames[i].id == INVALID_PAGE_ID) {
-      victim = (int32_t)i;
-      break;
-    }
+  if (page_id >= storage_num_pages(bp->sm)) {
+    pthread_mutex_unlock(&bp->latch);
+    return NULL;
   }
 
+  int32_t victim = acquire_victim_frame(bp);
   if (victim < 0) {
-    victim = clock_find_victim(bp);
-    if (victim < 0) {
-      pthread_mutex_unlock(&bp->latch);
-      return NULL;
-    }
-
-    Page *vp = &bp->frames[victim];
-    if (vp->is_dirty) {
-      if (storage_write_page(bp->sm, vp->id, vp) < 0) {
-        pthread_mutex_unlock(&bp->latch);
-        return NULL;
-      }
-    }
-
-    pt_remove(bp, vp->id);
+    pthread_mutex_unlock(&bp->latch);
+    return NULL;
   }
 
   Page *p = &bp->frames[victim];
   if (storage_read_page(bp->sm, page_id, p) < 0) {
+    p->id = INVALID_PAGE_ID;
+    p->pin_count = 0;
+    p->is_dirty = false;
+    bp->ref_bits[victim] = false;
     pthread_mutex_unlock(&bp->latch);
     return NULL;
   }
@@ -198,8 +236,11 @@ Page *bp_fetch_page(BufferPool *bp, page_id_t page_id) {
 }
 
 int bp_unpin_page(BufferPool *bp, page_id_t page_id, bool is_dirty) {
+  if (!bp || page_id == INVALID_PAGE_ID)
+    return -1;
+
   pthread_mutex_lock(&bp->latch);
-  
+
   int32_t frame = pt_lookup(bp, page_id);
   if (frame < 0) {
     pthread_mutex_unlock(&bp->latch);
@@ -220,7 +261,28 @@ int bp_unpin_page(BufferPool *bp, page_id_t page_id, bool is_dirty) {
   return 0;
 }
 
+static int flush_pinned_frame_locked(BufferPool *bp, Page *p) {
+  page_id_t pid = p->id;
+  p->pin_count++;
+  pthread_mutex_unlock(&bp->latch);
+
+  page_rlock(p);
+  int rc = storage_write_page(bp->sm, pid, p);
+
+  pthread_mutex_lock(&bp->latch);
+  if (rc == 0)
+    p->is_dirty = false;
+  p->pin_count--;
+  pthread_mutex_unlock(&bp->latch);
+
+  page_runlock(p);
+  return rc;
+}
+
 int bp_flush_page(BufferPool *bp, page_id_t page_id) {
+  if (!bp || page_id == INVALID_PAGE_ID)
+    return -1;
+
   pthread_mutex_lock(&bp->latch);
 
   int32_t frame = pt_lookup(bp, page_id);
@@ -229,67 +291,42 @@ int bp_flush_page(BufferPool *bp, page_id_t page_id) {
     return -1;
   }
 
-  Page *p = &bp->frames[frame];
-  if (storage_write_page(bp->sm, page_id, p) < 0) {
-    pthread_mutex_unlock(&bp->latch);
-    return -1;
-  }
-
-  p->is_dirty = false;
-  pthread_mutex_unlock(&bp->latch);
-  return 0;
+  return flush_pinned_frame_locked(bp, &bp->frames[frame]);
 }
 
 int bp_flush_all(BufferPool *bp) {
-  pthread_mutex_lock(&bp->latch);
+  if (!bp)
+    return -1;
+
   for (uint32_t i = 0; i < bp->num_frames; i++) {
-    if (bp->frames[i].id != INVALID_PAGE_ID && bp->frames[i].is_dirty) {
-      if (storage_write_page(bp->sm, bp->frames[i].id, &bp->frames[i]) < 0) {
-        pthread_mutex_unlock(&bp->latch);
+    pthread_mutex_lock(&bp->latch);
+    Page *p = &bp->frames[i];
+    if (p->id != INVALID_PAGE_ID && p->is_dirty) {
+      if (flush_pinned_frame_locked(bp, p) < 0)
         return -1;
-      }
-      bp->frames[i].is_dirty = false;
+    } else {
+      pthread_mutex_unlock(&bp->latch);
     }
   }
-  pthread_mutex_unlock(&bp->latch);
   return 0;
 }
 
 Page *bp_new_page(BufferPool *bp, page_id_t *out) {
+  if (!bp || !out)
+    return NULL;
+
   pthread_mutex_lock(&bp->latch);
-  
-  page_id_t new_id;
-  if (storage_allocate_page(bp->sm, &new_id) < 0) {
+
+  int32_t victim = acquire_victim_frame(bp);
+  if (victim < 0) {
     pthread_mutex_unlock(&bp->latch);
     return NULL;
   }
 
-  int32_t victim = -1;
-
-  for (uint32_t i = 0; i < bp->num_frames; i++) {
-    if (bp->frames[i].id == INVALID_PAGE_ID) {
-      victim = (int32_t)i;
-      break;
-    }
-  }
-
-  if (victim < 0) {
-    victim = clock_find_victim(bp);
-    if (victim < 0) {
-      storage_deallocate_page(bp->sm, new_id);
-      pthread_mutex_unlock(&bp->latch);
-      return NULL;
-    }
-
-    Page *vp = &bp->frames[victim];
-    if (vp->is_dirty) {
-      if (storage_write_page(bp->sm, vp->id, vp) < 0) {
-        storage_deallocate_page(bp->sm, new_id);
-        pthread_mutex_unlock(&bp->latch);
-        return NULL;
-      }
-    }
-    pt_remove(bp, vp->id);
+  page_id_t new_id;
+  if (storage_allocate_page(bp->sm, &new_id) < 0) {
+    pthread_mutex_unlock(&bp->latch);
+    return NULL;
   }
 
   Page *p = &bp->frames[victim];
@@ -305,6 +342,9 @@ Page *bp_new_page(BufferPool *bp, page_id_t *out) {
 }
 
 int bp_delete_page(BufferPool *bp, page_id_t page_id) {
+  if (!bp || page_id == INVALID_PAGE_ID)
+    return -1;
+
   pthread_mutex_lock(&bp->latch);
   int32_t frame = pt_lookup(bp, page_id);
 
@@ -314,7 +354,11 @@ int bp_delete_page(BufferPool *bp, page_id_t page_id) {
       pthread_mutex_unlock(&bp->latch);
       return -1;
     }
+  }
 
+  int ret = storage_deallocate_page(bp->sm, page_id);
+  if (ret == 0 && frame >= 0) {
+    Page *p = &bp->frames[frame];
     pt_remove(bp, page_id);
     p->id = INVALID_PAGE_ID;
     p->is_dirty = false;
@@ -322,7 +366,6 @@ int bp_delete_page(BufferPool *bp, page_id_t page_id) {
     bp->ref_bits[frame] = false;
   }
 
-  int ret = storage_deallocate_page(bp->sm, page_id);
   pthread_mutex_unlock(&bp->latch);
   return ret;
 }
